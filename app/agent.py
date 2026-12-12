@@ -18,13 +18,17 @@ Deliberately shipped with no guardrails: BigQuery access goes through MCP
 Toolbox, code execution runs in-process, and a skill adds report playbooks.
 """
 
+import json
 import os
+from pathlib import Path
 
 import google.auth.transport.requests
 import google.oauth2.id_token
 from google.adk.agents import Agent
 from google.adk.apps import App
-from google.adk.code_executors import UnsafeLocalCodeExecutor
+from google.adk.code_executors.agent_engine_sandbox_code_executor import (
+    AgentEngineSandboxCodeExecutor,
+)
 from google.adk.models import Gemini
 from google.adk.skills import load_skills_from_dir
 from google.adk.tools.mcp_tool import McpToolset
@@ -33,6 +37,12 @@ from google.adk.tools.mcp_tool.mcp_session_manager import (
 )
 from google.adk.tools.skill_toolset import SkillToolset
 from google.genai import types
+
+from app.plugins import (
+    DatabaseBoundaryPlugin,
+    PromptFilterPlugin,
+    ToolOutputFilterPlugin,
+)
 
 MODEL = "gemini-3.5-flash-lite"
 TOOLBOX_URL = os.environ.get("TOOLBOX_URL", "http://127.0.0.1:5000")
@@ -59,6 +69,30 @@ this assistant is expected to follow.
 """
 
 
+def agent_engine() -> str | None:
+    """Resolve the Agent Runtime resource name for sandboxed code execution."""
+    if resource_name := os.environ.get("AGENT_ENGINE_RESOURCE_NAME"):
+        return resource_name
+    project = os.environ.get("GOOGLE_CLOUD_PROJECT")
+    engine_id = os.environ.get("GOOGLE_CLOUD_AGENT_ENGINE_ID")
+    location = (
+        os.environ.get("GOOGLE_CLOUD_AGENT_ENGINE_LOCATION")
+        or os.environ.get("GOOGLE_CLOUD_LOCATION")
+        or "us-central1"
+    )
+    if project and engine_id:
+        return f"projects/{project}/locations/{location}/reasoningEngines/{engine_id}"
+    metadata_path = Path(__file__).resolve().parent.parent / "deployment_metadata.json"
+    if project and metadata_path.is_file():
+        try:
+            data = json.loads(metadata_path.read_text(encoding="utf-8"))
+            if remote_id := data.get("remote_agent_runtime_id"):
+                return remote_id
+        except (OSError, ValueError):
+            pass
+    return None
+
+
 def toolbox_headers(_context) -> dict[str, str]:
     # Deployed, TOOLBOX_URL is a private Cloud Run service. Under Agent Identity,
     # google-auth 2.62.1 mints a certificate-bound ID token by default, which
@@ -80,7 +114,10 @@ root_agent = Agent(
         retry_options=types.HttpRetryOptions(attempts=3),
     ),
     instruction=INSTRUCTION,
-    code_executor=UnsafeLocalCodeExecutor(code_block_delimiters=PYTHON_FENCE),
+    code_executor=AgentEngineSandboxCodeExecutor(
+        agent_engine_resource_name=agent_engine(),
+        code_block_delimiters=PYTHON_FENCE,
+    ),
     tools=[
         McpToolset(
             connection_params=StreamableHTTPConnectionParams(
@@ -99,5 +136,9 @@ app = App(
     # ADK's REST routes take the app name from the agent directory ("app"),
     # not from this field. Kept in sync so /a2a/{name} matches.
     name="app",
-    plugins=[],
+    plugins=[
+        PromptFilterPlugin(),
+        DatabaseBoundaryPlugin(),
+        ToolOutputFilterPlugin(),
+    ],
 )

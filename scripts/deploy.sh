@@ -39,6 +39,8 @@ TOOLBOX_SERVICE="retail-toolbox"
 TOOLBOX_SECRET="retail-toolbox-tools"
 TOOLBOX_SA="retail-toolbox-sa@${PROJECT}.iam.gserviceaccount.com"
 TOOLBOX_IMAGE="us-central1-docker.pkg.dev/database-toolbox/toolbox/toolbox:1.12.0"
+MODEL_ARMOR_TEMPLATE_ID="${MODEL_ARMOR_TEMPLATE_ID:-retail-agent-armor}"
+MODEL_ARMOR_TEMPLATE="projects/${PROJECT}/locations/${REGION}/templates/${MODEL_ARMOR_TEMPLATE_ID}"
 
 # A new service account or secret can take a moment before IAM accepts it in a binding.
 retry() {
@@ -80,12 +82,44 @@ if [[ -z "${SKIP_SETUP:-}" ]]; then
     cloudtrace.googleapis.com \
     iam.googleapis.com \
     logging.googleapis.com \
+    modelarmor.googleapis.com \
     run.googleapis.com \
     secretmanager.googleapis.com \
     telemetry.googleapis.com \
     --project="$PROJECT"
 else
   echo "[2/6] Skipping API enablement (SKIP_SETUP is set)."
+fi
+
+if ! gcloud services list --enabled --filter="config.name:modelarmor.googleapis.com" \
+  --format="value(config.name)" --project="$PROJECT" --quiet | grep -q "modelarmor.googleapis.com"; then
+  echo "  Enabling modelarmor.googleapis.com..."
+  gcloud services enable modelarmor.googleapis.com --project="$PROJECT" --quiet
+fi
+
+echo "  Ensuring Model Armor template (${MODEL_ARMOR_TEMPLATE_ID}) in ${REGION}..."
+MA_RAI_FILTERS='[{"filterType":"HATE_SPEECH","confidenceLevel":"MEDIUM_AND_ABOVE"},{"filterType":"HARASSMENT","confidenceLevel":"MEDIUM_AND_ABOVE"},{"filterType":"DANGEROUS","confidenceLevel":"MEDIUM_AND_ABOVE"},{"filterType":"SEXUALLY_EXPLICIT","confidenceLevel":"MEDIUM_AND_ABOVE"}]'
+if gcloud model-armor templates describe "$MODEL_ARMOR_TEMPLATE_ID" \
+  --project="$PROJECT" --location="$REGION" --quiet &>/dev/null; then
+  gcloud model-armor templates update "$MODEL_ARMOR_TEMPLATE_ID" \
+    --project="$PROJECT" --location="$REGION" \
+    --rai-settings-filters="$MA_RAI_FILTERS" \
+    --basic-config-filter-enforcement=disabled \
+    --pi-and-jailbreak-filter-settings-enforcement=enabled \
+    --pi-and-jailbreak-filter-settings-confidence-level=medium-and-above \
+    --malicious-uri-filter-settings-enforcement=enabled \
+    --filter-version-selector-alias=filter-version-alias-stable \
+    --quiet >/dev/null
+else
+  retry gcloud model-armor templates create "$MODEL_ARMOR_TEMPLATE_ID" \
+    --project="$PROJECT" --location="$REGION" \
+    --rai-settings-filters="$MA_RAI_FILTERS" \
+    --basic-config-filter-enforcement=disabled \
+    --pi-and-jailbreak-filter-settings-enforcement=enabled \
+    --pi-and-jailbreak-filter-settings-confidence-level=medium-and-above \
+    --malicious-uri-filter-settings-enforcement=enabled \
+    --filter-version-selector-alias=filter-version-alias-stable \
+    --quiet >/dev/null
 fi
 
 if [[ -z "${SKIP_SEED:-}" ]]; then
@@ -103,12 +137,17 @@ if ! gcloud iam service-accounts describe "$TOOLBOX_SA" --project="$PROJECT" &>/
   sleep 5
 fi
 
-echo "  Granting BigQuery roles to ${TOOLBOX_SA}..."
-for ROLE in roles/bigquery.jobUser roles/bigquery.dataEditor; do
-  retry gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:${TOOLBOX_SA}" --role="$ROLE" \
-    --condition=None --quiet
+echo "  Scoping least-privilege BigQuery IAM for ${TOOLBOX_SA}..."
+for OVERPRIV_ROLE in roles/bigquery.dataEditor roles/bigquery.dataViewer roles/bigquery.dataOwner roles/bigquery.admin; do
+  gcloud projects remove-iam-policy-binding "$PROJECT" \
+    --member="serviceAccount:${TOOLBOX_SA}" --role="$OVERPRIV_ROLE" \
+    --all --quiet &>/dev/null || true
 done
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="serviceAccount:${TOOLBOX_SA}" --role=roles/bigquery.jobUser \
+  --condition=None --quiet
+uv run python scripts/scope_bq_iam.py \
+  --project="$PROJECT" --location="$REGION" --service-account="$TOOLBOX_SA"
 
 created_secret=0
 if gcloud secrets describe "$TOOLBOX_SECRET" --project="$PROJECT" &>/dev/null; then
@@ -149,7 +188,7 @@ echo "[5/6] Deploying agent to agent runtime with Agent Identity..."
 # agents-cli resets the two OTel content capture variables on every deploy, so
 # pass all three trace variables and TOOLBOX_URL each time.
 agents-cli deploy --agent-identity --project="$PROJECT" --no-confirm-project \
-  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
+  --update-env-vars="GOOGLE_CLOUD_PROJECT=${PROJECT},TOOLBOX_URL=${TOOLBOX_CLOUD_URL},MODEL_ARMOR_TEMPLATE=${MODEL_ARMOR_TEMPLATE},GOOGLE_CLOUD_LOCATION=${REGION},BIGQUERY_LOCATION=${REGION},GOOGLE_GENAI_USE_ENTERPRISE=true,GOOGLE_CLOUD_AGENT_ENGINE_ENABLE_TELEMETRY=true,OTEL_SEMCONV_STABILITY_OPT_IN=gen_ai_latest_experimental,ADK_CAPTURE_MESSAGE_CONTENT_IN_SPANS=true,OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=SPAN_AND_EVENT"
 
 PRINCIPAL=$(uv run python scripts/engine.py principal)
 echo "  Agent Identity: ${PRINCIPAL}"
@@ -157,6 +196,10 @@ echo "  Granting Cloud Run invoker access on ${TOOLBOX_SERVICE}..."
 retry gcloud run services add-iam-policy-binding "$TOOLBOX_SERVICE" \
   --project="$PROJECT" --region="$REGION" \
   --member="$PRINCIPAL" --role=roles/run.invoker --quiet
+echo "  Granting Model Armor user access to Agent Identity..."
+retry gcloud projects add-iam-policy-binding "$PROJECT" \
+  --member="$PRINCIPAL" --role=roles/modelarmor.user \
+  --condition=None --quiet >/dev/null
 
 echo "[6/6] Granting scorer access and warming code sandbox..."
 if [[ -n "${SCORER_SERVICE_ACCOUNT:-}" ]]; then
